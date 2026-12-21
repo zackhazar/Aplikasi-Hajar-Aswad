@@ -1272,8 +1272,29 @@ async function loadData() {
     return null;
   }
 }
-async function saveData(d) {
-  if (!d) return false;
+/* Revisi data: setiap simpan memberi nomor revisi baru (meta.rev).
+   Simpan hanya berhasil kalau revisi di cloud masih sama dengan yang
+   terakhir kita baca. Kalau beda, berarti perangkat/user lain sudah
+   menyimpan duluan -> JANGAN timpa, laporkan sebagai konflik. */
+const newRev = () =>
+  Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+const revOf = (content) => content?.meta?.rev ?? null;
+
+async function fetchCloudRev() {
+  const { data, error } = await supabase
+    .from("settings")
+    .select("rev:content->meta->>rev")
+    .eq("id", CLOUD_ID);
+  if (error) throw error;
+  const rows = Array.isArray(data) ? data : data ? [data] : [];
+  if (!rows.length) return { exists: false, rev: null };
+  return { exists: true, rev: rows[0].rev ?? null };
+}
+
+/* return: { ok, conflict, rev } */
+async function saveData(d, baseRev) {
+  if (!d) return { ok: false, conflict: false, rev: baseRev };
+  const rev = newRev();
   try {
     const payload = {
       ...d,
@@ -1281,24 +1302,39 @@ async function saveData(d) {
         ...(d.meta || {}),
         app: "hajar-aswad-finance",
         savedAt: new Date().toISOString(),
+        rev,
+        prevRev: baseRev ?? null,
       },
     };
-    const { data: updated, error } = await supabase
+    let q = supabase
       .from("settings")
       .update({ content: payload })
-      .eq("id", CLOUD_ID)
-      .select("id");
+      .eq("id", CLOUD_ID);
+    q =
+      baseRev == null
+        ? q.is("content->meta->>rev", null)
+        : q.eq("content->meta->>rev", baseRev);
+    const { data: updated, error } = await q.select("id");
     if (error) throw error;
-    if (!updated || updated.length === 0) {
-      const { error: insertError } = await supabase
-        .from("settings")
-        .insert({ id: CLOUD_ID, content: payload });
-      if (insertError) throw insertError;
+    if (updated && updated.length > 0) return { ok: true, conflict: false, rev };
+
+    // Tidak ada baris yang ter-update: baris belum ada, atau revisi sudah berubah.
+    const cloud = await fetchCloudRev();
+    if (cloud.exists) {
+      console.warn(
+        "Simpan dibatalkan: data di cloud sudah diubah dari perangkat lain.",
+        { baseRev, cloudRev: cloud.rev }
+      );
+      return { ok: false, conflict: true, rev: baseRev };
     }
-    return true;
+    const { error: insertError } = await supabase
+      .from("settings")
+      .insert({ id: CLOUD_ID, content: payload });
+    if (insertError) throw insertError;
+    return { ok: true, conflict: false, rev };
   } catch (e) {
     console.error("Gagal menyimpan ke cloud:", e);
-    return false;
+    return { ok: false, conflict: false, rev: baseRev };
   }
 }
 
@@ -1392,6 +1428,7 @@ function SyncBadge({ status }) {
     saving: ["sync-saving", "Menyimpan…", Cloud],
     saved: ["sync-saved", "Tersimpan", Check],
     error: ["sync-error", "Gagal simpan", CloudOff],
+    conflict: ["sync-error", "Konflik data", AlertTriangle],
   };
   const [cls, lbl, I] = map[status] || map.saved;
   return (
@@ -1772,6 +1809,10 @@ function FinanceApp({ session }) {
   const skipSave = useRef(true);
   const savingRef = useRef(false);
   const pendingRef = useRef(null);
+  const revRef = useRef(null); // revisi cloud terakhir yang kita kenal
+  const conflictRef = useRef(false);
+  const [conflict, setConflict] = useState(false);
+  const [reloading, setReloading] = useState(false);
 
   // modals
   const [txModal, setTxModal] = useState(null);
@@ -1792,14 +1833,29 @@ function FinanceApp({ session }) {
 
   /* ---------- save queue (anti race-condition) ---------- */
   const flushSave = async () => {
+    if (conflictRef.current) return; // jangan timpa data orang lain
     if (savingRef.current || pendingRef.current === null) return;
     savingRef.current = true;
     const d = pendingRef.current;
     pendingRef.current = null;
     setSync("saving");
-    const ok = await saveData(d);
+    const res = await saveData(d, revRef.current);
     savingRef.current = false;
-    setSync(ok ? "saved" : "error");
+    if (res.ok) {
+      revRef.current = res.rev;
+      setSync("saved");
+    } else if (res.conflict) {
+      conflictRef.current = true;
+      pendingRef.current = null;
+      setConflict(true);
+      setSync("conflict");
+      return;
+    } else {
+      // gagal jaringan dll: simpan ulang data ini di percobaan berikutnya
+      if (pendingRef.current === null) pendingRef.current = d;
+      setSync("error");
+      return;
+    }
     if (pendingRef.current !== null) flushSave(); // ada perubahan baru saat menyimpan
   };
   const queueSave = (d) => {
@@ -1808,12 +1864,79 @@ function FinanceApp({ session }) {
     flushSave();
   };
 
+  /* Muat ulang data terbaru dari cloud (setelah konflik / ada perubahan
+     dari perangkat lain). Riwayat undo dikosongkan karena isinya berasal
+     dari versi lama — kalau dipakai bisa menimpa perubahan orang lain. */
+  const reloadFromCloud = async () => {
+    setReloading(true);
+    const cloud = await loadData();
+    setReloading(false);
+    if (!cloud) {
+      notify("Gagal memuat data terbaru. Periksa koneksi lalu coba lagi.");
+      return false;
+    }
+    pendingRef.current = null;
+    revRef.current = revOf(cloud);
+    conflictRef.current = false;
+    cloudReadyRef.current = true;
+    skipSave.current = true;
+    setConflict(false);
+    setUndoStack([]);
+    setUndoOpen(false);
+    setUndoConfirm(null);
+    setData(normalize(cloud));
+    setSync("saved");
+    return true;
+  };
+
+  /* Saat tab kembali aktif: kalau cloud sudah berubah dan kita tidak sedang
+     punya perubahan yang belum tersimpan, ambil versi terbaru otomatis. */
+  useEffect(() => {
+    if (!loaded) return;
+    const check = async () => {
+      if (document.visibilityState === "hidden") return;
+      if (!cloudReadyRef.current || conflictRef.current) return;
+      if (savingRef.current || pendingRef.current !== null) return;
+      try {
+        const cloud = await fetchCloudRev();
+        if (
+          cloud.exists &&
+          cloud.rev !== revRef.current &&
+          !savingRef.current &&
+          pendingRef.current === null
+        ) {
+          await reloadFromCloud();
+        }
+      } catch (e) {
+        /* offline: abaikan, dicek lagi nanti */
+      }
+    };
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    return () => {
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+    };
+    // eslint-disable-next-line
+  }, [loaded]);
+
+  /* Coba simpan ulang otomatis saat koneksi kembali */
+  useEffect(() => {
+    const retry = () => {
+      if (pendingRef.current !== null) flushSave();
+    };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+    // eslint-disable-next-line
+  }, []);
+
   /* ---------- load sekali di awal ---------- */
   useEffect(() => {
     (async () => {
       const cloud = await loadData();
       if (cloud) {
         cloudReadyRef.current = true;
+        revRef.current = revOf(cloud);
         setData(normalize(cloud));
       } else {
         cloudReadyRef.current = false;
@@ -2568,6 +2691,27 @@ function FinanceApp({ session }) {
 
       {/* MAIN */}
       <main className="main">
+        {conflict && (
+          <div className="conflict-bar" role="alert">
+            <AlertTriangle size={18} />
+            <div className="conflict-text">
+              <b>Perubahan terakhirmu BELUM tersimpan.</b>
+              <span>
+                Data sudah diubah dari perangkat/akun lain, jadi aplikasi
+                tidak menimpanya. Muat ulang data terbaru, lalu ulangi
+                perubahan yang barusan kamu buat.
+              </span>
+            </div>
+            <button
+              className="btn btn-primary"
+              disabled={reloading}
+              onClick={reloadFromCloud}
+            >
+              <RotateCcw size={15} />{" "}
+              {reloading ? "Memuat…" : "Muat data terbaru"}
+            </button>
+          </div>
+        )}
         <header className="topbar">
           <button
             className="mobile-toggle"
@@ -8748,7 +8892,10 @@ function ImportMutasi({ data, onClose, onImport }) {
       pdfjs.GlobalWorkerOptions.workerSrc =
         "https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
     }
-    const pdf = await pdfjs.getDocument({ data: bytes }).promise;
+    // isEvalSupported:false menutup celah CVE-2024-4367 (PDF berbahaya bisa
+    // menjalankan JavaScript lewat font) pada pdfjs-dist < 4.2.67.
+    const pdf = await pdfjs.getDocument({ data: bytes, isEvalSupported: false })
+      .promise;
     const out = [];
     for (let p = 1; p <= pdf.numPages; p++) {
       const page = await pdf.getPage(p);
@@ -10919,6 +11066,9 @@ tr.clickable:hover{background:#faf8f2}
 .sync-saving svg{animation:pulse 1s infinite}
 .sync-saved{background:rgba(31,157,107,.13);color:var(--green)}
 .sync-error{background:rgba(192,73,47,.13);color:var(--red)}
+.conflict-bar{position:sticky;top:0;z-index:60;display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 12px;padding:12px 16px;border-radius:12px;background:#fdecea;border:1px solid rgba(192,73,47,.45);color:var(--red)}
+.conflict-text{flex:1;min-width:220px;display:flex;flex-direction:column;gap:2px;font-size:13px;line-height:1.45}
+.conflict-text span{color:#7a3a2c}
 
 /* document AI */
 .doc-upload-box{border:1px solid var(--line);background:linear-gradient(135deg,#fff,#faf8f2);border-radius:12px;padding:14px;margin-bottom:16px}
