@@ -490,6 +490,79 @@ const serviceAlert = (g, sid) => {
 };
 const groupAlerts = (g) =>
   neededIds(g).filter((id) => serviceAlert(g, id)).length;
+
+/* Detail satu layanan yang "merah": kenapa merah, sisa waktu, dsb. */
+const addDaysIso = (iso, n) => {
+  const d = new Date(iso);
+  d.setDate(d.getDate() + n);
+  return d.toISOString();
+};
+const alertInfo = (g, sid) => {
+  const kind = serviceAlert(g, sid);
+  if (!kind) return null;
+  const def = servicesForGroup(g).find((s) => s.id === sid);
+  if (!def) return null;
+  const sv = (g.services && g.services[sid]) || { status: "Belum" };
+  const depN = daysUntil(g.departDate);
+  const dueN = sv.due ? daysUntil(sv.due) : null;
+  // Kalau deadline belum diisi, pakai target internal: H-lead sebelum berangkat
+  const target = !sv.due && g.departDate ? addDaysIso(g.departDate, -def.lead) : null;
+  const targetN = target ? daysUntil(target) : null;
+  return {
+    kind,
+    g,
+    def,
+    sv,
+    depN,
+    dueN,
+    target,
+    targetN,
+    departed: depN !== null && depN < 0,
+  };
+};
+const alertLabel = (a) =>
+  a.departed
+    ? "Belum ditutup"
+    : a.kind === "overdue"
+    ? "Lewat deadline"
+    : "Mendesak";
+const alertReason = (a) =>
+  a.departed
+    ? "Rombongan sudah berangkat, tapi layanan ini belum ditandai Selesai/N/A."
+    : a.kind === "overdue"
+    ? "Deadline layanan sudah lewat dan statusnya belum Selesai."
+    : `Keberangkatan tinggal ${a.depN} hari, padahal layanan ini idealnya beres H-${a.def.lead}.`;
+const alertDeadlineText = (a) => {
+  if (a.sv.due) {
+    if (a.dueN < 0)
+      return `Terlambat ${Math.abs(a.dueN)} hari (deadline ${fmtDate(a.sv.due)})`;
+    if (a.dueN === 0) return `Deadline HARI INI (${fmtDate(a.sv.due)})`;
+    return `Sisa ${a.dueN} hari (deadline ${fmtDate(a.sv.due)})`;
+  }
+  if (a.target) {
+    const t = `target H-${a.def.lead} = ${fmtDate(a.target)}`;
+    if (a.targetN < 0)
+      return `Deadline belum diisi · ${t}, sudah lewat ${Math.abs(a.targetN)} hari`;
+    if (a.targetN === 0) return `Deadline belum diisi · ${t} (hari ini)`;
+    return `Deadline belum diisi · ${t}, sisa ${a.targetN} hari`;
+  }
+  return "Deadline belum diisi";
+};
+const collectAlerts = (groups) => {
+  const out = [];
+  (groups || []).forEach((g) =>
+    neededIds(g).forEach((sid) => {
+      const a = alertInfo(g, sid);
+      if (a) out.push(a);
+    })
+  );
+  const rank = (a) => (a.departed ? 2 : a.kind === "overdue" ? 0 : 1);
+  return out.sort(
+    (x, y) =>
+      rank(x) - rank(y) ||
+      new Date(x.g.departDate || "2999") - new Date(y.g.departDate || "2999")
+  );
+};
 const groupFinance = (g, data) => {
   const tx = (data?.tx || []).filter((t) => t.groupId === g.id);
   const income = tx
@@ -2888,6 +2961,7 @@ function FinanceApp({ session }) {
                 selGroup,
                 setSelGroup,
                 setService,
+                setGroupServices,
                 setBulkJamaahModal,
                 setJamaahModal,
                 delJamaah,
@@ -3437,6 +3511,267 @@ function Dashboard({
         </div>
       </div>
     </div>
+  );
+}
+
+/* Titik status layanan. Kalau merah: popup detail saat kursor diarahkan
+   (laptop) atau saat diketuk (HP), dengan tombol buka rombongan. */
+function ServiceDot({ g, s, sv, onOpen }) {
+  const a = alertInfo(g, s.id);
+  const ref = useRef(null);
+  const popRef = useRef(null);
+  const hideT = useRef(null);
+  const [pos, setPos] = useState(null);
+
+  const cancelHide = () => {
+    if (hideT.current) clearTimeout(hideT.current);
+    hideT.current = null;
+  };
+  const hide = () => {
+    cancelHide();
+    setPos(null);
+  };
+  const hideSoon = () => {
+    cancelHide();
+    hideT.current = setTimeout(() => setPos(null), 180);
+  };
+  const show = () => {
+    cancelHide();
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const W = 300;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - W / 2, vw - W - 8));
+    const above = r.bottom + 260 > vh && r.top > 260;
+    setPos({ left, top: above ? r.top - 8 : r.bottom + 8, above });
+  };
+
+  useEffect(() => {
+    if (!pos) return;
+    const onDown = (e) => {
+      if (ref.current?.contains(e.target) || popRef.current?.contains(e.target))
+        return;
+      hide();
+    };
+    const onScroll = () => hide();
+    const onKey = (e) => e.key === "Escape" && hide();
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+      document.removeEventListener("keydown", onKey);
+    };
+    // eslint-disable-next-line
+  }, [pos]);
+  useEffect(() => () => cancelHide(), []);
+
+  const cls =
+    "svc-dot " + (SVC_CLS[sv.status] || "") + (a ? " dot-alert" : "");
+  if (!a) return <span title={s.label + ": " + sv.status} className={cls} />;
+
+  const tagCls = a.departed
+    ? "apop-tag tag-grey"
+    : a.kind === "overdue"
+    ? "apop-tag tag-red"
+    : "apop-tag tag-amber";
+
+  return (
+    <>
+      <span
+        ref={ref}
+        role="button"
+        tabIndex={0}
+        aria-label={s.label + " perlu dicek"}
+        className={cls + " dot-hover"}
+        // Hover hanya untuk mouse; di HP pakai ketuk (click) saja,
+        // supaya ketukan tidak terbaca dua kali (hover lalu klik).
+        onPointerEnter={(e) => e.pointerType === "mouse" && show()}
+        onPointerLeave={(e) => e.pointerType === "mouse" && hideSoon()}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (pos && !hideT.current) hide();
+          else show();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            pos ? hide() : show();
+          }
+        }}
+      />
+      {pos &&
+        createPortal(
+          <div
+            ref={popRef}
+            className={"apop" + (pos.above ? " apop-above" : "")}
+            style={{ left: pos.left, top: pos.top }}
+            onPointerEnter={(e) => e.pointerType === "mouse" && cancelHide()}
+            onPointerLeave={(e) => e.pointerType === "mouse" && hideSoon()}
+          >
+            <div className="apop-head">
+              <span className={tagCls}>
+                <AlertTriangle size={11} /> {alertLabel(a)}
+              </span>
+              <button className="icon-btn sm" onClick={hide} aria-label="Tutup">
+                <X size={13} />
+              </button>
+            </div>
+            <div className="apop-title">{a.def.label}</div>
+            <div className="apop-sub">{g.name}</div>
+            <div className="apop-reason">{alertReason(a)}</div>
+            <div className="apop-row">
+              <Clock size={13} /> <span>{alertDeadlineText(a)}</span>
+            </div>
+            <div className="apop-row">
+              <Plane size={13} />{" "}
+              <span>
+                Berangkat {countdownLabel(g.departDate)}
+                {g.departDate ? ` · ${fmtDate(g.departDate)}` : ""}
+              </span>
+            </div>
+            <div className="apop-row">
+              <ClipboardList size={13} />{" "}
+              <span>
+                Status <b>{a.sv.status || "Belum"}</b>
+                {a.sv.pic ? ` · PIC ${a.sv.pic}` : " · PIC belum diisi"}
+              </span>
+            </div>
+            {a.sv.note ? <div className="apop-note">{a.sv.note}</div> : null}
+            {onOpen && (
+              <button
+                className="btn btn-xs btn-primary apop-btn"
+                onClick={() => {
+                  hide();
+                  onOpen(g.id);
+                }}
+              >
+                Buka rombongan <ChevronRight size={13} />
+              </button>
+            )}
+          </div>,
+          document.body
+        )}
+    </>
+  );
+}
+
+/* Daftar semua item "perlu dicek" (dibuka dari kartu statistik) */
+function AlertListModal({ items, onClose, onOpenGroup, setService }) {
+  const active = items.filter((a) => !a.departed);
+  const stale = items.filter((a) => a.departed);
+  const Row = ({ a }) => (
+    <tr
+      className={
+        a.departed ? "" : a.kind === "overdue" ? "row-over" : "row-soon"
+      }
+    >
+      <td>
+        <b>{a.def.label}</b>
+        <div className="muted xs">{alertLabel(a)}</div>
+      </td>
+      <td className="sm">
+        <button className="link" onClick={() => onOpenGroup(a.g.id)}>
+          {a.g.name}
+        </button>
+        <div className="muted xs">
+          {countdownLabel(a.g.departDate)}
+          {a.g.departDate ? " · " + fmtDate(a.g.departDate) : ""}
+        </div>
+      </td>
+      <td className="sm">
+        {alertDeadlineText(a)}
+        <div className="muted xs">
+          Status {a.sv.status || "Belum"}
+          {a.sv.pic ? " · PIC " + a.sv.pic : ""}
+        </div>
+      </td>
+      <td className="actions">
+        <button
+          className="btn btn-xs btn-out"
+          title="Tandai layanan ini Selesai"
+          onClick={() => setService(a.g.id, a.def.id, { status: "Selesai" })}
+        >
+          <Check size={13} /> Selesai
+        </button>
+        {a.departed && (
+          <button
+            className="btn btn-xs btn-out"
+            title="Layanan ini tidak dipakai rombongan ini"
+            onClick={() => setService(a.g.id, a.def.id, { status: "N/A" })}
+          >
+            N/A
+          </button>
+        )}
+        <button
+          className="btn btn-xs btn-primary"
+          onClick={() => onOpenGroup(a.g.id)}
+        >
+          Buka
+        </button>
+      </td>
+    </tr>
+  );
+  const Table = ({ list }) => (
+    <div className="table-wrap">
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Layanan</th>
+            <th>Rombongan</th>
+            <th>Keterangan</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((a) => (
+            <Row key={a.g.id + ":" + a.def.id} a={a} />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+  return (
+    <Modal
+      wide
+      title={"Item Perlu Dicek (" + items.length + ")"}
+      sub="Diurutkan dari yang paling mendesak. Tombol Selesai/N/A bisa di-undo."
+      onClose={onClose}
+    >
+      {items.length === 0 ? (
+        <Empty text="Tidak ada yang perlu dicek 🎉" />
+      ) : (
+        <div className="stack">
+          {active.length > 0 && (
+            <div>
+              <div className="alist-head">
+                <AlertCircle size={15} /> Rombongan yang akan berangkat (
+                {active.length})
+              </div>
+              <Table list={active} />
+            </div>
+          )}
+          {stale.length > 0 && (
+            <div>
+              <div className="alist-head muted">
+                <Clock size={15} /> Rombongan sudah berangkat, layanan belum
+                ditutup ({stale.length})
+              </div>
+              <p className="muted xs" style={{ margin: "0 0 8px" }}>
+                Biasanya cuma lupa ditandai. Klik Selesai kalau sudah beres,
+                atau N/A kalau layanan ini memang tidak dipakai.
+              </p>
+              <Table list={stale} />
+            </div>
+          )}
+        </div>
+      )}
+    </Modal>
   );
 }
 
@@ -6052,6 +6387,7 @@ function Keberangkatan({
   setTxModal,
   setInvoiceModal,
 }) {
+  const [alertOpen, setAlertOpen] = useState(false);
   if (selGroup) {
     const g = data.groups.find((x) => x.id === selGroup);
     if (!g)
@@ -6090,18 +6426,25 @@ function Keberangkatan({
     (a, b) =>
       new Date(a.departDate || "2999") - new Date(b.departDate || "2999")
   );
+  // Cek jadwal berdekatan HANYA untuk rombongan yang belum berangkat.
+  // (Dulu rombongan yang sudah lewat ikut dihitung, jadi angkanya membengkak.)
   const clashIds = new Set();
-  for (let i = 0; i < groups.length; i++)
-    for (let j = i + 1; j < groups.length; j++) {
-      const a = groups[i],
-        b = groups[j];
-      if (!a.departDate || !b.departDate) continue;
+  const clashPairs = [];
+  const futureDated = groups.filter((g) => {
+    const n = daysUntil(g.departDate);
+    return n !== null && n >= 0;
+  });
+  for (let i = 0; i < futureDated.length; i++)
+    for (let j = i + 1; j < futureDated.length; j++) {
+      const a = futureDated[i],
+        b = futureDated[j];
       const diff = Math.abs(
-        (new Date(a.departDate) - new Date(b.departDate)) / 864e5
+        Math.round((new Date(a.departDate) - new Date(b.departDate)) / 864e5)
       );
       if (diff <= 3) {
         clashIds.add(a.id);
         clashIds.add(b.id);
+        clashPairs.push({ a, b, diff });
       }
     }
   const upcoming = groups.filter((g) => {
@@ -6112,7 +6455,9 @@ function Keberangkatan({
     const n = daysUntil(g.departDate);
     return n !== null && n >= 0 && n <= 30;
   }).length;
-  const needCheck = groups.reduce((s, g) => s + groupAlerts(g), 0);
+  const alertItems = collectAlerts(groups);
+  const needCheck = alertItems.length;
+  const staleCount = alertItems.filter((a) => a.departed).length;
 
   return (
     <div className="stack">
@@ -6153,14 +6498,41 @@ function Keberangkatan({
           tone={needCheck ? "red" : "green"}
           label="Item Perlu Dicek"
           value={needCheck}
+          foot={
+            needCheck
+              ? (staleCount
+                  ? staleCount + " dari rombongan yang sudah berangkat · "
+                  : "") + "klik untuk lihat detail"
+              : "semua aman"
+          }
+          onClick={needCheck ? () => setAlertOpen(true) : undefined}
         />
       </div>
-      {clashIds.size > 0 && (
+      {alertOpen && (
+        <AlertListModal
+          items={alertItems}
+          onClose={() => setAlertOpen(false)}
+          onOpenGroup={(gid) => {
+            setAlertOpen(false);
+            setSelGroup(gid);
+          }}
+          setService={setService}
+        />
+      )}
+      {clashPairs.length > 0 && (
         <div className="clash-banner">
           <AlertTriangle size={16} />
           <span>
-            Ada {clashIds.size} rombongan dengan tanggal berangkat berdekatan (≤
-            3 hari). Pastikan tim handling & jadwal tidak tabrakan.
+            Ada {clashIds.size} rombongan yang berangkat berdekatan (≤ 3 hari):{" "}
+            {clashPairs
+              .map(
+                (p) =>
+                  `${p.a.name} & ${p.b.name} (${
+                    p.diff === 0 ? "hari yang sama" : "selisih " + p.diff + " hari"
+                  })`
+              )
+              .join("; ")}
+            . Pastikan tim handling & jadwal tidak tabrakan.
           </span>
         </div>
       )}
@@ -6176,6 +6548,7 @@ function Keberangkatan({
               g={g}
               data={data}
               clash={clashIds.has(g.id)}
+              onOpenGroup={setSelGroup}
               onOpen={() => setSelGroup(g.id)}
               onFinance={() => setSelGroup(g.id)}
               onEdit={() => setGroupModal(g)}
@@ -6197,7 +6570,16 @@ function Keberangkatan({
   );
 }
 
-function GroupCard({ g, data, clash, onOpen, onFinance, onEdit, onDelete }) {
+function GroupCard({
+  g,
+  data,
+  clash,
+  onOpen,
+  onOpenGroup,
+  onFinance,
+  onEdit,
+  onDelete,
+}) {
   const prog = groupProgress(g);
   const jcount = data.jamaah.filter((j) => j.groupId === g.id).length;
   const alerts = groupAlerts(g);
@@ -6270,14 +6652,13 @@ function GroupCard({ g, data, clash, onOpen, onFinance, onEdit, onDelete }) {
           const s = servicesForGroup(g).find((x) => x.id === id);
           if (!s) return null;
           const sv = (g.services && g.services[s.id]) || { status: "Belum" };
-          const al = serviceAlert(g, s.id);
           return (
-            <span
+            <ServiceDot
               key={s.id}
-              title={al ? serviceAlertText(s, sv, al, g) : s.label + ": " + sv.status}
-              className={
-                "svc-dot " + SVC_CLS[sv.status] + (al ? " dot-alert" : "")
-              }
+              g={g}
+              s={s}
+              sv={sv}
+              onOpen={onOpenGroup}
             />
           );
         })}
@@ -6891,17 +7272,9 @@ function Pelayanan({ data, setSelGroup, setView, setService }) {
                       const sv = (g.services && g.services[s.id]) || {
                         status: "Belum",
                       };
-                      const al = serviceAlert(g, s.id);
                       return (
                         <td key={s.id} className="mtx-c">
-                          <span
-                            title={al ? serviceAlertText(s, sv, al, g) : s.label + ": " + sv.status}
-                            className={
-                              "svc-dot " +
-                              SVC_CLS[sv.status] +
-                              (al ? " dot-alert" : "")
-                            }
-                          />
+                          <ServiceDot g={g} s={s} sv={sv} onOpen={open} />
                         </td>
                       );
                     })}
@@ -11294,6 +11667,24 @@ tr.clickable:hover{background:#faf8f2}
 .svc-selesai{background:var(--green)}
 .svc-na{background:#ece7da;opacity:.55}
 .svc-dot.dot-alert{box-shadow:0 0 0 2px rgba(192,73,47,.55);background:var(--red)}
+.svc-dot.dot-hover{cursor:pointer;transition:transform .12s ease}
+.svc-dot.dot-hover:hover,.svc-dot.dot-hover:focus{transform:scale(1.35);outline:none}
+.apop{font-family:'Plus Jakarta Sans',system-ui,sans-serif;position:fixed;z-index:1000;width:300px;max-width:calc(100vw - 16px);background:#fff;border:1px solid #e6dfcf;border-radius:14px;box-shadow:0 14px 40px rgba(20,30,25,.18);padding:12px 14px;font-size:12.5px;line-height:1.45;color:var(--ink,#1d2a24);animation:apopIn .12s ease}
+.apop-above{transform:translateY(-100%)}
+@keyframes apopIn{from{opacity:0}to{opacity:1}}
+.apop-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.apop-tag{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;padding:3px 8px;border-radius:20px}
+.tag-red{background:rgba(192,73,47,.13);color:var(--red)}
+.tag-amber{background:rgba(201,138,30,.16);color:#9a6a12}
+.tag-grey{background:#efebe1;color:#6f6a5c}
+.apop-title{font-size:14px;font-weight:700}
+.apop-sub{color:var(--muted);margin-bottom:6px}
+.apop-reason{background:#faf6ec;border-radius:8px;padding:7px 9px;margin-bottom:8px}
+.apop-row{display:flex;align-items:flex-start;gap:7px;margin:4px 0}
+.apop-row svg{flex:none;margin-top:2px;color:var(--muted)}
+.apop-note{margin-top:6px;padding:6px 9px;border-left:3px solid #e6dfcf;color:#5d584c;font-style:italic}
+.apop-btn{margin-top:10px;width:100%;justify-content:center}
+.alist-head{display:flex;align-items:center;gap:7px;font-weight:700;font-size:13.5px;margin:4px 0 8px}
 .gc-alert{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--red);background:rgba(192,73,47,.08);padding:7px 10px;border-radius:8px}
 .gc-actions{display:flex;gap:6px;margin-top:auto}
 .clash-banner{display:flex;align-items:center;gap:10px;background:rgba(192,73,47,.1);border:1px solid rgba(192,73,47,.3);color:#9a3a26;border-radius:12px;padding:13px 16px;font-size:13px;font-weight:500}
